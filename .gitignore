@@ -2,6 +2,8 @@
 .terraform/
 *.tfstate
 *.tfstate.backup
+*.tfplan
+.terraform.lock.hcl
 terraform.tfstate*
 crash.log
 
@@ -23,3 +25,8 @@ __pycache__/
 # env
 .env.local
 .env
+video-processing-api/.terraform.tfstate.lock.info
+
+# cache
+.localstack
+tmp/*

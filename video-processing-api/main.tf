@@ -115,6 +115,63 @@ resource "aws_route_table_association" "b" {
 }
 
 # -----------------------------
+# Public Subnet + Internet/NAT egress
+# -----------------------------
+resource "aws_subnet" "public_a" {
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = var.public_subnet_a_cidr
+  availability_zone       = local.availability_zones[0]
+  map_public_ip_on_launch = true
+  tags = { Name = "${var.project}-public-a" }
+}
+
+resource "aws_internet_gateway" "igw" {
+  vpc_id = aws_vpc.main.id
+  tags   = { Name = "${var.project}-igw" }
+}
+
+resource "aws_eip" "nat" {
+  domain = "vpc"
+  tags   = { Name = "${var.project}-nat-eip" }
+}
+
+resource "aws_nat_gateway" "ngw" {
+  allocation_id = aws_eip.nat.id
+  subnet_id     = aws_subnet.public_a.id
+  tags          = { Name = "${var.project}-nat" }
+  depends_on    = [aws_internet_gateway.igw]
+}
+
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.main.id
+  tags   = { Name = "${var.project}-rt-public" }
+}
+
+resource "aws_route" "public_internet" {
+  route_table_id         = aws_route_table.public.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.igw.id
+}
+
+resource "aws_route_table_association" "public_a" {
+  subnet_id      = aws_subnet.public_a.id
+  route_table_id = aws_route_table.public.id
+}
+
+# Default routes for private subnets via NAT
+resource "aws_route" "private_a_default" {
+  route_table_id         = aws_route_table.private_a.id
+  destination_cidr_block = "0.0.0.0/0"
+  nat_gateway_id         = aws_nat_gateway.ngw.id
+}
+
+resource "aws_route" "private_b_default" {
+  route_table_id         = aws_route_table.private_b.id
+  destination_cidr_block = "0.0.0.0/0"
+  nat_gateway_id         = aws_nat_gateway.ngw.id
+}
+
+# -----------------------------
 # EFS + Security Groups
 # -----------------------------
 resource "aws_security_group" "lambda" {
@@ -191,10 +248,51 @@ resource "aws_efs_access_point" "ap" {
 # -----------------------------
 resource "aws_s3_bucket" "input" {
   bucket = "${var.project}-input-${var.env}-${data.aws_caller_identity.current.account_id}-${data.aws_region.current.name}"
+  cors_rule {
+    allowed_methods = ["GET", "HEAD"]
+    allowed_origins = ["*"]
+    allowed_headers = ["*"]
+    expose_headers  = ["ETag", "Content-Length", "Content-Type"]
+    max_age_seconds = 86400
+  }
 }
 
 resource "aws_s3_bucket" "output" {
   bucket = "${var.project}-output-${var.env}-${data.aws_caller_identity.current.account_id}-${data.aws_region.current.name}"
+  cors_rule {
+    allowed_methods = ["GET", "HEAD"]
+    allowed_origins = ["*"]
+    allowed_headers = ["*"]
+    expose_headers  = ["ETag", "Content-Length", "Content-Type"]
+    max_age_seconds = 86400
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "output" {
+  bucket = aws_s3_bucket.output.id
+
+  block_public_acls       = false
+  block_public_policy     = false
+  ignore_public_acls      = false
+  restrict_public_buckets = false
+}
+
+resource "aws_s3_bucket_policy" "output_public_read" {
+  bucket = aws_s3_bucket.output.id
+  depends_on = [aws_s3_bucket_public_access_block.output]
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "PublicReadGetObject"
+        Effect    = "Allow"
+        Principal = "*"
+        Action    = "s3:GetObject"
+        Resource  = "${aws_s3_bucket.output.arn}/*"
+      }
+    ]
+  })
 }
 
 # -----------------------------
@@ -295,8 +393,8 @@ resource "aws_lambda_function" "processor" {
   filename         = data.archive_file.lambda_zip.output_path
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
 
-  timeout = 60
-  memory_size = 2048
+  timeout = 900
+  memory_size = 3008
 
   layers = length(local.chosen_ffmpeg_layer_arn) > 0 ? [local.chosen_ffmpeg_layer_arn] : []
 
@@ -316,6 +414,7 @@ resource "aws_lambda_function" "processor" {
       OUTPUT_BUCKET = aws_s3_bucket.output.bucket
       MOUNT_PATH    = "/mnt/efs"
       QUEUE_URL     = aws_sqs_queue.jobs.url
+      AWS_REGION    = data.aws_region.current.name
     }
   }
 }
@@ -342,6 +441,16 @@ resource "aws_lambda_event_source_mapping" "sqs_trigger" {
 resource "aws_apigatewayv2_api" "http" {
   name          = "${var.project}-${var.env}-api"
   protocol_type = "HTTP"
+
+  # Enable CORS for browser clients (React app)
+  cors_configuration {
+    allow_origins     = ["*"]
+    allow_methods     = ["GET", "POST", "OPTIONS"]
+    allow_headers     = ["content-type", "authorization"]
+    expose_headers    = ["content-type"]
+    max_age           = 86400
+    allow_credentials = false
+  }
 }
 
 resource "aws_apigatewayv2_integration" "lambda" {
